@@ -25,5 +25,10 @@
     "approved_for_review": true,
     "merged_and_deployed": false,
     "release_browser_validation": "NOT_YET"
+  },
+  "existing_public_wasm_relocation_2026_12_06": {
+    "owner_requested": true,
+    "scope": "Existing public browser examples moved below playground/ with documentation as root; no new model/audio assets or experimental source publication.",
+    "publication_guard": "Separate generated file inventory and unchanged docs tree; no second publisher."
   }
 }

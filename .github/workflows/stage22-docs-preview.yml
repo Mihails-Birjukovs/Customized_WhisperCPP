@@ -11,6 +11,9 @@ on:
       - 'scripts/check_stage22_built_site.py'
       - 'tests/site_docs/**'
       - '.github/workflows/stage22-docs-preview.yml'
+      - '.github/workflows/stage22-pages.yml'
+      - '.github/workflows/deploy-examples-wasm.yml'
+      - 'scripts/assemble_pages_playground.py'
   workflow_dispatch:
 permissions:
   contents: read
@@ -35,3 +38,11 @@ jobs:
         run: zensical build --clean --strict
       - name: Check built HTML and styles
         run: python scripts/check_stage22_built_site.py
+      - name: Setup emsdk
+        uses: emscripten-core/setup-emsdk@6ab9eb1bda2574c4ddb79809fc9247783eaf9021 # v14, inherited public build
+      - name: Build public WASM examples
+        run: |
+          emcmake cmake -S . -B build-em -DCMAKE_BUILD_TYPE=Release -DWHISPER_WASM_SINGLE_FILE=ON
+          cmake --build build-em --parallel 2
+      - name: Assemble isolated playground and verify unchanged documentation
+        run: python scripts/assemble_pages_playground.py
