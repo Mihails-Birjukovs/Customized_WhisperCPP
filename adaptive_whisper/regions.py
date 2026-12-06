@@ -264,7 +264,7 @@ def run_adaptive_regions(
                     review_flags=[flag for row in rows for flag in row.get("candidate_review",{}).get("flags",[])
                                   if flag!="REMAINING_OUTPUT_PATHOLOGIES"]
                     try:
-                        acoustic=energy_review(src,base.read_text(encoding="utf-8-sig"),preview_path.read_text(encoding="utf-8-sig"),audio_ms,tuple(x.window_ms for x in selected_recoveries),policy.candidate_review)
+                        acoustic=energy_review(src,base.read_text(encoding="utf-8-sig"),preview_path.read_text(encoding="utf-8-sig"),audio_ms,tuple(x.window_ms for x in selected_recoveries),policy.candidate_review,deadline=started+policy.max_wall_s)
                         review_flags.extend(acoustic["flags"])
                         full_timeline["candidate_review_energy"]=acoustic
                     except (ValueError,UnicodeError,OSError) as exc:

@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import math
 import re
-from .coverage import CoveragePolicy, region_energy_coverage
+from .coverage import CoveragePolicy, energy_masks_many, region_energy_from_mask
 
 _LANG = re.compile(r"[a-z]{2,3}(?:-[a-z]{2,8})?\Z")
 _NATIVE = re.compile(r"auto-detected language:\s*([a-z][a-z-]*)\s*\(p\s*=\s*([0-9.]+)\)", re.I)
@@ -18,10 +18,17 @@ class CandidateReviewPolicy:
     energy_worsening_ms: int = 1000
     energy_min_agreement: int = 2
     energy_review: bool = True
-    max_energy_source_ms: int = 240000
+    max_energy_source_ms: int = 14400000  # Four-hour explicit source cap; not a speech criterion.
     boundary_guard_ms: int = 1500
+    execute_language_retries: bool = False
+    max_language_retry_jobs: int = 1
+    language_retry_timeout_s: int = 240
 
     def __post_init__(self):
+        if self.max_language_retry_jobs<1 or self.language_retry_timeout_s<1:
+            raise ValueError('Invalid alternate budget')
+        if self.execute_language_retries and self.expected_language is None:
+            raise ValueError('Alternate execution requires explicit expected language')
         if self.expected_language is not None and not _LANG.fullmatch(self.expected_language):
             raise ValueError("Expected language must be an explicit code")
         if not (0 < self.low_probability < self.neighbor_probability <= 1):
@@ -78,7 +85,7 @@ def language_review(windows: list[dict], policy: CandidateReviewPolicy) -> dict:
             "probabilities_not_calibrated":True,"code_switching_not_ruled_out":True}
 
 def energy_review(audio: Path, baseline: str, candidate: str, duration: int,
-                  scopes: tuple[tuple[int,int], ...], policy: CandidateReviewPolicy) -> dict:
+                  scopes: tuple[tuple[int,int], ...], policy: CandidateReviewPolicy, *, deadline:float|None=None) -> dict:
     if not policy.energy_review:
         return {"status":"DISABLED","flags":[]}
     if duration > policy.max_energy_source_ms:
@@ -91,6 +98,9 @@ def energy_review(audio: Path, baseline: str, candidate: str, duration: int,
         for label,b in (("start",start),("end",end)):
             if 0 < b < duration:
                 regions[f"region_{i}_{label}"]=(max(0,b-policy.boundary_guard_ms),min(duration,b+policy.boundary_guard_ms))
+    policies=tuple(CoveragePolicy(energy_dbfs=t) for t in policy.energy_thresholds)
+    masks,actual_duration=energy_masks_many(audio,policies,deadline=deadline)
+    if actual_duration!=duration:raise ValueError('Energy/source clock mismatch')
     measurements = {}
     flags = []
     for label,(s,e) in regions.items():
@@ -99,11 +109,13 @@ def energy_review(audio: Path, baseline: str, candidate: str, duration: int,
             flags.append("ENERGY_REVIEW_INSUFFICIENT_INTERVAL_"+label.upper())
             continue
         vals=[]
-        for threshold in policy.energy_thresholds:
-            p=CoveragePolicy(energy_dbfs=threshold)
-            a=region_energy_coverage(audio,baseline,s,e,p)
-            b=region_energy_coverage(audio,candidate,s,e,p)
-            vals.append({"threshold_dbfs":threshold,"baseline":a,"candidate":b,
+        import time
+        if deadline is not None and time.perf_counter()>=deadline:
+            raise TimeoutError("Energy review budget exhausted")
+        for mask,p in zip(masks,policies):
+            a=region_energy_from_mask(mask,duration,baseline,s,e,p)
+            b=region_energy_from_mask(mask,duration,candidate,s,e,p)
+            vals.append({"threshold_dbfs":p.energy_dbfs,"baseline":a,"candidate":b,
                          "delta_uncovered_energy_ms":b["uncaptioned_high_energy_ms"]-a["uncaptioned_high_energy_ms"]})
         measurements[label]=vals
         if sum(x["delta_uncovered_energy_ms"]>=policy.energy_worsening_ms for x in vals)>=policy.energy_min_agreement:

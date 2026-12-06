@@ -86,6 +86,46 @@ def energy_mask(pcm16_wav:Path,policy:CoveragePolicy)->tuple[list[bool],int]:
     return result,exact_ms
 
 
+def energy_masks_many(audio:Path, policies:tuple[CoveragePolicy,...], *,
+                      deadline:float|None=None)->tuple[tuple[list[bool],...],int]:
+    """One PCM scan; identical legacy frame/bridge/minimum-duration rules.
+
+    Memory is O(number of fixed-width frames times thresholds), not PCM bytes.
+    A deadline is optional; no partial measurement is returned on expiry.
+    """
+    import time
+    if not policies or len({p.frame_ms for p in policies})!=1:
+        raise ValueError("Shared analysis frame width required")
+    frame=policies[0].frame_ms
+    limits=[(10.0**(p.energy_dbfs/20.0)*32768.0)**2 for p in policies]
+    masks=[[] for p in policies]
+    with wave.open(str(audio),"rb") as src:
+        if (src.getnchannels(),src.getsampwidth(),src.getframerate(),src.getcomptype())!=(1,2,16000,"NONE"):
+            raise ValueError("Expected mono 16 kHz PCM16 WAV")
+        total=src.getnframes()
+        while True:
+            if deadline is not None and time.perf_counter()>=deadline:
+                raise TimeoutError("Energy scan budget exhausted")
+            payload=src.readframes(16*frame)
+            if not payload:break
+            values=array("h");values.frombytes(payload)
+            if sys.byteorder!="little":values.byteswap()
+            if not values:break
+            power=sum(x*x for x in values)/len(values)
+            for mask,limit in zip(masks,limits):mask.append(power>=limit)
+    for result,policy in zip(masks,policies):
+        if policy.bridge_gap_ms//frame:
+            active=_intervals(result,frame)
+            for (_,old_end),(next_start,_) in zip(active,active[1:]):
+                if 0<next_start-old_end<=policy.bridge_gap_ms:
+                    a,b=old_end//frame,next_start//frame
+                    result[a:b]=[True]*(b-a)
+        for a,b in _intervals(result,frame):
+            if b-a<policy.min_active_ms:
+                result[a//frame:b//frame]=[False]*((b-a)//frame)
+    return tuple(masks),round(total*1000/16000)
+
+
 def coverage_report(audio:Path,srt_text:str,policy:CoveragePolicy=CoveragePolicy())->dict:
     """SRT coverage of high-energy frames (not independently verified speech)."""
     mask,duration=energy_mask(audio,policy)
@@ -247,6 +287,12 @@ def region_energy_coverage(audio:Path,srt_text:str,start_ms:int,end_ms:int,
     certify that retained captions contain the correct words.
     """
     mask,duration=energy_mask(audio,policy)
+    return region_energy_from_mask(mask,duration,srt_text,start_ms,end_ms,policy)
+
+
+def region_energy_from_mask(mask:list[bool],duration:int,srt_text:str,
+                            start_ms:int,end_ms:int,policy:CoveragePolicy)->dict:
+    """Reuse an identically generated energy mask on the same source clock."""
     if start_ms<0 or end_ms>duration or start_ms>=end_ms:
         raise ValueError("Invalid original source ROI")
     first=math.ceil(start_ms/policy.frame_ms)

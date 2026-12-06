@@ -638,15 +638,18 @@ def run_adaptive(
                             flags.append("ASSEMBLY_BOUNDARY_HAZARDS")
                         if detect_pathologies(full,audio_ms,policy=policy.detection):
                             flags.append("REMAINING_OUTPUT_PATHOLOGIES")
-                        energy=energy_review(src,text,full,audio_ms,(span,),policy.candidate_review)
+                        energy=energy_review(src,text,full,audio_ms,(span,),policy.candidate_review,deadline=begin+policy.max_wall_s)
                         flags.extend(energy["flags"])
                 except (ValueError,UnicodeError,OSError) as exc:
                     flags.append("CANDIDATE_REVIEW_INCOMPLETE")
                     energy={"status":"FAILED_REVIEW_REQUIRED","reason_type":type(exc).__name__,"flags":[]}
+                from .alternate_candidates import execute_candidates
+                alternate=execute_candidates(chosen=chosen,work=output_parent/f"attempt_{best[1]:02d}_{chosen['strategy']}",runner=(adapters_by_strategy or {}).get(chosen['strategy'],adapter),model_name=model_name,vad_name=vad_name,policy=policy,report=report,started=begin)
                 report["candidate_review"]={"policy":asdict(policy.candidate_review),"language":language,"energy":energy,
                     "assembly_hazards_count":assembly_hazards,"flags":sorted(set(flags)),
                     "status":"REVIEW_REQUIRED" if flags else "STRUCTURAL_PREVIEW_ONLY_UNVERIFIED",
-                    "automatic_promotion":False,"automatic_retry_execution":False}
+                    "automatic_promotion":False,"automatic_retry_execution":policy.candidate_review.execute_language_retries,
+                    "alternate_language_candidates":alternate}
                 if flags:
                     report["status"]="PATHOLOGY_CLEARED_CANDIDATE_REVIEW_REQUIRED"
         elif all(x["status"].startswith("SKIPPED") for x in report["attempts"]):

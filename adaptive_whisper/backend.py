@@ -141,9 +141,17 @@ class WhisperCppAdapter:
                                    None if gpu else "No positive CUDA initialization evidence")
         return BackendEvidence(self.engine, True, False, None, vad_cpu, None)
 
+    def input_hashes(self,audio:Path,model_name:str,vad_name:str)->dict[str,str]:
+        for name in (model_name,vad_name):
+            if Path(name).name!=name or name in ("",".",".."):
+                raise ValueError("Invalid model name")
+        paths={"model":self.runtime/"models"/model_name,"vad":self.runtime/"models"/vad_name,
+               "audio":audio,"binary":self.exe}
+        return {k:sha256_file(ensure_inside(v,self.workspace)) for k,v in paths.items()}
+
     def run_once(self, audio: Path, model_name: str, vad_name: str,
                  output_dir: Path, profile: DecodeProfile, timeout_s: int = 600,
-                 watchdog: WatchdogPolicy | None = None) -> dict[str, Any]:
+                 watchdog: WatchdogPolicy | None = None, *, expected_hashes: dict[str,str] | None = None) -> dict[str, Any]:
         """Run without overwriting. Preserves raw stderr/stdout and command metadata."""
         if timeout_s < 1:
             raise ValueError("Timeout must be positive")
@@ -154,9 +162,12 @@ class WhisperCppAdapter:
         output_dir.mkdir()
         output_dir = ensure_inside(output_dir, self.workspace)
         command = self.args(audio, model_name, vad_name, output_dir / "transcript", profile)
-        paths = {"model": self.runtime / "models" / model_name,
-                 "vad": self.runtime / "models" / vad_name, "audio": audio, "binary": self.exe}
-        hashes = {k: sha256_file(ensure_inside(v, self.workspace)) for k, v in paths.items()}
+        hashes = self.input_hashes(audio,model_name,vad_name)
+        if expected_hashes is not None and hashes!=expected_hashes:
+            raise ValueError("Native prelaunch hash mismatch")
+        with (output_dir/"PRELAUNCH.json").open("x",encoding="utf-8") as f:
+            json.dump({"command":command,"profile":asdict(profile),"hashes":hashes,
+                       "timeout_s":timeout_s,"state":"PRELAUNCH_VERIFIED"},f,indent=2)
         env = os.environ.copy()
         for variable in ("TMP", "TEMP", "TMPDIR"):
             env[variable] = str(self.workspace / "temp")
@@ -179,15 +190,18 @@ class WhisperCppAdapter:
             try:
                 result = subprocess.run(command, cwd=self.runtime, env=env, timeout=timeout_s,
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                        text=True, errors="replace", check=False)
+                                        check=False)
                 exit_code: int | None = result.returncode
-                stdout, stderr = result.stdout, result.stderr
+                raw_out,raw_err=result.stdout,result.stderr
                 timed_out = False
             except subprocess.TimeoutExpired as exc:
                 exit_code = None
                 timed_out = True
-                stdout = str(exc.stdout or b"")
-                stderr = str(exc.stderr or b"")
+                raw_out,raw_err=exc.stdout or b"",exc.stderr or b""
+            (output_dir/"stdout.raw.log").write_bytes(raw_out)
+            (output_dir/"stderr.raw.log").write_bytes(raw_err)
+            stdout=raw_out.decode("utf-8",errors="replace")
+            stderr=raw_err.decode("utf-8",errors="replace")
             elapsed = round(time.perf_counter() - begin, 3)
         (output_dir / "stdout.log").write_text(stdout, encoding="utf-8")
         (output_dir / "stderr.log").write_text(stderr, encoding="utf-8")
@@ -214,6 +228,9 @@ class WhisperCppAdapter:
             "inference_passed": inference_passed,
             "watchdog": watcher,
             "evidence": {**asdict(evidence), "engine": evidence.engine.value},
+            "output_sha256":{name:sha256_file(output_dir/name) for name in
+               ("PRELAUNCH.json","stdout.raw.log","stderr.raw.log","stdout.log","stderr.log","transcript.txt","transcript.srt","transcript.json")
+               if (output_dir/name).is_file()},
             "accepted": inference_passed
                         and (not profile.native_json_full or native_status["json_valid"]),
         }
