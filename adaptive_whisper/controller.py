@@ -23,7 +23,8 @@ from .stitch import merge_windows
 from .native_json import write_canonical_separate, NativeJsonIntegrityError
 from .watchdog import WatchdogPolicy
 from .coverage import coverage_report,compare_machine_hypotheses
-from .full_timeline import write_full_timeline_preview
+from .full_timeline import write_full_timeline_preview, assemble_full_timeline
+from .candidate_review import CandidateReviewPolicy, language_evidence, language_review, energy_review
 
 
 @dataclass(frozen=True)
@@ -180,6 +181,7 @@ class AdaptivePolicy:
     boundary_review_penalty_s: float = 30.0
     watchdog: WatchdogPolicy | None = None
     compose_full_timeline_preview: bool = False
+    candidate_review: CandidateReviewPolicy | None = None
 
     def __post_init__(self):
         if (self.assumed_native_rtf<=0 or self.estimated_startup_s<0 or
@@ -505,6 +507,10 @@ def run_adaptive(
                     "srt_present":bool(srt),
                     "status":"CHECK_PENDING",
                 }
+                if policy.candidate_review is not None:
+                    logfile=target/"stderr.log"
+                    log=logfile.read_text(encoding="utf-8",errors="replace") if logfile.is_file() else ""
+                    entry["language_evidence"]=language_evidence(log,profile.language)
                 entry["status"]=(
                     "PROVISIONAL_OUTPUT_OK"
                     if (entry["native_inference_passed"] and
@@ -532,6 +538,8 @@ def run_adaptive(
                                                policy=policy.detection)
             conflicted=[c for c in joined.conflicts if
                         c["kind"]!="DUPLICATE_CUE_SUPPRESSED"]
+            if policy.candidate_review is not None:
+                attempt["language_review"]=language_review(attempt["windows"],policy.candidate_review)
             attempt["joined_cue_count"]=summary.cue_count
             attempt["join_conflicts"]=len(conflicted)
             attempt["joined_anomalies"]=[asdict(t) for t in joined_triggers]
@@ -609,6 +617,38 @@ def run_adaptive(
                             "source_historical_srt_unchanged":True,
                         }
                         report["status"]="PATHOLOGY_CLEARED_FULL_TIMELINE_ASSEMBLY_FAILED"
+            if policy.candidate_review is not None:
+                chosen=next(x for x in report["attempts"] if x["index"]==best[1])
+                language=chosen["language_review"]
+                flags=[x["code"] for x in language["findings"]]
+                if chosen.get("join_conflicts",0):
+                    flags.append("INHERITED_NATIVE_JOIN_CONFLICTS")
+                energy={"status":"NOT_MEASURED","flags":[]}
+                assembly_hazards=None
+                try:
+                    win=chosen["windows"]
+                    span=(min(x["source_start_ms"] for x in win),max(x["source_end_ms"] for x in win))
+                    recovered=(output_parent/f"attempt_{best[1]:02d}_{chosen['strategy']}"/"provisional_recovery.srt").read_text(encoding="utf-8-sig",errors="strict")
+                    if text is None:
+                        flags.append("NO_HISTORICAL_BASELINE_FOR_COMPARISON")
+                    else:
+                        full,assembly=assemble_full_timeline(text,recovered,original_duration_ms=audio_ms,repaired_audio_window_ms=span)
+                        assembly_hazards=assembly["hazards_count"]
+                        if assembly_hazards:
+                            flags.append("ASSEMBLY_BOUNDARY_HAZARDS")
+                        if detect_pathologies(full,audio_ms,policy=policy.detection):
+                            flags.append("REMAINING_OUTPUT_PATHOLOGIES")
+                        energy=energy_review(src,text,full,audio_ms,(span,),policy.candidate_review)
+                        flags.extend(energy["flags"])
+                except (ValueError,UnicodeError,OSError) as exc:
+                    flags.append("CANDIDATE_REVIEW_INCOMPLETE")
+                    energy={"status":"FAILED_REVIEW_REQUIRED","reason_type":type(exc).__name__,"flags":[]}
+                report["candidate_review"]={"policy":asdict(policy.candidate_review),"language":language,"energy":energy,
+                    "assembly_hazards_count":assembly_hazards,"flags":sorted(set(flags)),
+                    "status":"REVIEW_REQUIRED" if flags else "STRUCTURAL_PREVIEW_ONLY_UNVERIFIED",
+                    "automatic_promotion":False,"automatic_retry_execution":False}
+                if flags:
+                    report["status"]="PATHOLOGY_CLEARED_CANDIDATE_REVIEW_REQUIRED"
         elif all(x["status"].startswith("SKIPPED") for x in report["attempts"]):
             report["status"]="NO_RETRY_BUDGET_FOR_COMPLETE_COVERAGE"
     report["estimated_actual_wall_s"]=round(time.perf_counter()-begin,3)

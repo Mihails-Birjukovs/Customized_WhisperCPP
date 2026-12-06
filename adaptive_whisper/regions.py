@@ -18,6 +18,7 @@ from .controller import (
     AdaptivePolicy, NativeAdapter, RetryStrategy, Trigger, _source_pcm16,
     detect_pathologies, run_adaptive,
 )
+from .candidate_review import energy_review
 from .multi_timeline import (
     RecoveryFile, OwnershipOverlapError, write_multi_timeline_preview,
 )
@@ -178,6 +179,8 @@ def run_adaptive_regions(
             "ledger_sha256": sha256_file(child / "adaptive_decision_ledger.json"),
             "human_audio_accuracy_verified": False,
         })
+        if policy.candidate_review is not None:
+            row["candidate_review"]=result.get("candidate_review",{"status":"NOT_COMPLETED","flags":["CANDIDATE_REVIEW_INCOMPLETE"]})
         if (result["status"].startswith("PATHOLOGY_CLEARED") and
                 result.get("selected_provisional_attempt") is not None):
             selected_id = result["selected_provisional_attempt"]
@@ -205,6 +208,9 @@ def run_adaptive_regions(
         if completed == len(regions) else
         "PARTIAL_REGIONS_UNRESOLVED"
     )
+    if (policy.candidate_review is not None and completed == len(regions) and regions
+            and any(row.get("candidate_review",{}).get("flags") for row in rows)):
+        status = "ALL_REGIONS_CANDIDATE_REVIEW_REQUIRED"
     full_timeline: dict[str, Any] = {
         "status": "NOT_REQUESTED", "preview_written": False,
         "auto_release_authorized": False,
@@ -251,7 +257,21 @@ def run_adaptive_regions(
                     "source_window_ownership": combined["source_window_ownership"],
                     "auto_release_authorized": False,
                 }
-                if remaining or combined["hazards_count"] or upstream_conflicts:
+                review_flags=[]
+                if policy.candidate_review is not None:
+                    # A child preview can retain other regions' original pathologies.
+                    # Evaluate residual triggers on the completed joint timeline instead.
+                    review_flags=[flag for row in rows for flag in row.get("candidate_review",{}).get("flags",[])
+                                  if flag!="REMAINING_OUTPUT_PATHOLOGIES"]
+                    try:
+                        acoustic=energy_review(src,base.read_text(encoding="utf-8-sig"),preview_path.read_text(encoding="utf-8-sig"),audio_ms,tuple(x.window_ms for x in selected_recoveries),policy.candidate_review)
+                        review_flags.extend(acoustic["flags"])
+                        full_timeline["candidate_review_energy"]=acoustic
+                    except (ValueError,UnicodeError,OSError) as exc:
+                        review_flags.append("CANDIDATE_REVIEW_INCOMPLETE")
+                        full_timeline["candidate_review_energy"]={"status":"FAILED","reason_type":type(exc).__name__}
+                    full_timeline["candidate_review_flags"]=sorted(set(review_flags))
+                if remaining or combined["hazards_count"] or upstream_conflicts or review_flags:
                     status = "ALL_REGIONS_FULL_TIMELINE_REVIEW_REQUIRED"
                 else:
                     status = "ALL_REGIONS_FULL_TIMELINE_STRUCTURAL_UNVERIFIED"
