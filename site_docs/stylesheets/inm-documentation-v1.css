@@ -56,3 +56,9 @@ footer.md-footer .md-footer-meta .md-copyright a:focus-visible{
  .md-header__button.md-logo img,.md-logo img{width:86px;height:32px;}
  .md-footer-meta__inner::after{flex-basis:54px;width:54px;height:54px;}
 }
+
+/* Homepage hero: reuse the already approved horizontal institutional mark. */
+.inm-hero-heading{display:flex;align-items:center;justify-content:space-between;gap:.75rem;flex-wrap:wrap;}
+.inm-hero-heading .inm-eyebrow{margin:.25rem 0;}
+.inm-hero .inm-hero-logo{display:block;width:210px;max-width:100%;height:auto;background:#fff;padding:.35rem .55rem;border-radius:.25rem;box-sizing:border-box;}
+@media(max-width:720px){.inm-hero-heading{align-items:flex-start;flex-direction:column;gap:.65rem;}.inm-hero .inm-hero-logo{width:175px;}}

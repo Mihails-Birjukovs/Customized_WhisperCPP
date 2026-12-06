@@ -1,7 +1,10 @@
 # Customized WhisperCPP
 
 <div class="inm-hero">
+<div class="inm-hero-heading">
 <p class="inm-eyebrow">Experimental transcription framework</p>
+<img class="inm-hero-logo" src="assets/inm-horizontal.svg" alt="Institute of Numerical Modelling, University of Latvia" width="210" height="76">
+</div>
 <h2>Recover from output loops. Preserve the evidence.</h2>
 <p>Source-clock-aware diagnostics, bounded CUDA retries and review-first transcript assembly around the whisper.cpp runtime.</p>
 </div>
