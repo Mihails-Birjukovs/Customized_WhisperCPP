@@ -1,17 +1,8 @@
-name: Stage 22 Zensical Documentation — Pages
+name: Unified scientific documentation and WASM playground — Pages
 on:
   push:
     branches:
       - master
-    paths:
-      - '.github/workflows/stage22-pages.yml'
-      - 'zensical.toml'
-      - 'site_docs/**'
-      - 'docs/STAGE22_SITE_SOURCE_ALLOWLIST_v1.json'
-      - 'docs/STAGE22_PUBLICATION_AUTHORIZATION_v1.json'
-      - 'scripts/validate_stage22_docs.py'
-      - 'scripts/check_stage22_built_site.py'
-      - 'tests/site_docs/**'
   workflow_dispatch:
 
 permissions: {}
@@ -44,9 +35,17 @@ jobs:
         run: zensical build --clean --strict
       - name: Verify built HTML/CSS/navigation
         run: python scripts/check_stage22_built_site.py
+      - name: Setup emsdk
+        uses: emscripten-core/setup-emsdk@6ab9eb1bda2574c4ddb79809fc9247783eaf9021 # v14, inherited public build
+      - name: Build public WASM examples
+        run: |
+          emcmake cmake -S . -B build-em -DCMAKE_BUILD_TYPE=Release -DWHISPER_WASM_SINGLE_FILE=ON
+          cmake --build build-em --parallel 2
+      - name: Assemble isolated playground and verify unchanged documentation
+        run: python scripts/assemble_pages_playground.py
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5
-      - name: Upload only generated static site
+      - name: Upload validated combined static site
         uses: actions/upload-pages-artifact@v4
         with:
           path: site

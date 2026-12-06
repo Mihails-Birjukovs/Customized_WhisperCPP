@@ -37,6 +37,8 @@ def verify():
   raise ValueError("Header INM logo or favicon absent from generated page")
  if "inm-square-footer.svg" not in css.read_text(encoding="utf-8"):
   raise ValueError("Approved INM footer logo CSS absent")
+ if 'href="playground/"' not in page or "Open transcription playground" not in page:
+  raise ValueError("Homepage playground link missing")
  if "md-source" not in page or "github.com/Mihails-Birjukovs/Customized_WhisperCPP" not in page:
   raise ValueError("Public GitHub repository icon link missing from header")
  return {"html_and_css_present":True,"nav_pages":8,
