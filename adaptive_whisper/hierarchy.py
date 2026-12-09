@@ -27,10 +27,15 @@ class HierarchyPolicy:
     child_max_ms:int=60000
     child_temperature:float=.2
     detection:DetectionPolicy=DetectionPolicy()
+    child_escalations:tuple[tuple[int,float],...]=() # additional (guard_ms, temperature), explicit opt-in
     def __post_init__(self):
         if (min(self.max_jobs,self.max_decode_ms,self.max_wall_s,self.timeout_s,self.child_max_ms)<1
             or self.child_guard_ms<0 or not 0<=self.child_temperature<=1):
             raise ValueError("Invalid hierarchy policy")
+        if len(self.child_escalations)>2 or any(type(g) is not int or g<0 or not 0<=t<=1 for g,t in self.child_escalations):
+            raise ValueError("Invalid bounded child escalation")
+        if len(set(((self.child_guard_ms,self.child_temperature),)+self.child_escalations))!=1+len(self.child_escalations):
+            raise ValueError("Duplicate child strategy")
 
 @dataclass(frozen=True)
 class ReusedParent:
@@ -90,7 +95,7 @@ def run_hierarchy(*,workspace:Path,adapter,source:Path,baseline:Path,output:Path
         profile:DecodeProfile,model_name:str,vad_name:str,
         expected_source_sha256:str,expected_baseline_sha256:str,runtime_hashes:dict,
         policy:HierarchyPolicy=HierarchyPolicy(),reused:dict[int,ReusedParent]|None=None,
-        historical_wall_s:float=0.)->dict:
+        historical_wall_s:float=0.,region_only:bool=False)->dict:
     """One bounded child per eligible failed parent; explicit replay or fresh mode.
 
     Historical elapsed time is charged to the cumulative wall allowance, while
@@ -101,7 +106,8 @@ def run_hierarchy(*,workspace:Path,adapter,source:Path,baseline:Path,output:Path
     if not 0<=historical_wall_s<policy.max_wall_s:raise ValueError("Invalid historical wall charge")
     deadline=begin+policy.max_wall_s-historical_wall_s
     source=ensure_inside(source,workspace);baseline=ensure_inside(baseline,workspace)
-    ensure_inside(output.parent,workspace)
+    parent=ensure_inside(output.parent,workspace)
+    if output.resolve().parent!=parent:raise ValueError('Unstable output parent')
     if output.exists():raise FileExistsError(output)
     if sha256_file(source)!=expected_source_sha256 or sha256_file(baseline)!=expected_baseline_sha256:
         raise ValueError("Original source mismatch")
@@ -131,6 +137,7 @@ def run_hierarchy(*,workspace:Path,adapter,source:Path,baseline:Path,output:Path
         "baseline_sha256":expected_baseline_sha256,"historical_wall_s_charged":historical_wall_s,
         "charged_jobs":len(old),"charged_decode_ms":sum(w.duration_ms for w in windows[:len(old)]),
         "reused_jobs":len(old),"new_jobs":0,"parents":[],"full_preview_written":False,
+        "region_only":region_only,"region_preview_written":False,
         "automatic_promotion":False,"human_accuracy_verified":False}
     selected=[];original_receipts=[]
     base=baseline.read_text(encoding="utf-8-sig")
@@ -178,42 +185,47 @@ def run_hierarchy(*,workspace:Path,adapter,source:Path,baseline:Path,output:Path
             if triggers:
                 if any(t.kind not in ("micro_loop","long_loop") for t in triggers):
                     raise ValueError("Non-repetition parent failure not eligible for child")
-                lo=max(0,min(t.start_ms for t in triggers)-policy.child_guard_ms)
-                hi=min(w.duration_ms,max(t.end_ms for t in triggers)+policy.child_guard_ms)
-                if hi-lo>policy.child_max_ms or hi<=lo or (lo==0 and hi==w.duration_ms):
-                    raise ValueError("Child scope not strictly localized")
-                child=RetryWindow(1,w.global_start_ms+lo,w.global_start_ms+hi)
-                # Reserve all not-yet-executed parent windows; child cannot consume their budget.
                 future=[z for z in windows[i+1:] if z.job not in old]
-                row["child"]={"source_interval_ms":[child.global_start_ms,child.global_end_ms],
-                              "status":"NOT_EXECUTED"}
-                cp=replace(profile,temperature=policy.child_temperature)
-                cs,cr,cq,cd,ca=execute(child,f"w{w.job:03d}_child01",cp,
-                    reserve_jobs=len(future),reserve_ms=sum(z.duration_ms for z in future))
-                row["child"].update(native_receipt_sha256=sha256_file(cd/"result.json"),
-                    native_srt_sha256=sha256_file(cd/"transcript.srt"),json_quality=cq,
-                    native_language=language_evidence((cd/"stderr.log").read_text(encoding="utf-8",errors="replace"),cp.language))
-                _cues(cs,child.duration_ms)
-                ct=detect_pathologies(cs,child.duration_ms,policy=policy.detection)
-                row["child"]["detected"]=[asdict(t) for t in ct]
-                if ct:
-                    row["child"]["status"]="REJECTED_RESIDUAL_PATHOLOGY";raise ValueError("Child pathology remains")
-                shifted=_shift(cs,lo,child.duration_ms)
-                candidate,ledger=assemble_full_timeline(s,shifted,original_duration_ms=w.duration_ms,
-                                                        repaired_audio_window_ms=(lo,hi))
-                _cues(candidate,w.duration_ms)
-                remain=detect_pathologies(candidate,w.duration_ms,policy=policy.detection)
-                _text(output/f"w{w.job:03d}_child_composed.provisional.srt",candidate)
-                _write(output/f"w{w.job:03d}_child_composed.ledger.json",ledger)
-                row["child"].update(composed_sha256=_sha(candidate),hazards=ledger["hazards_count"],
-                                    residual_detected=[asdict(t) for t in remain])
-                if remain:
-                    row["child"]["status"]="REJECTED_COMPOSED_PATHOLOGY";raise ValueError("Parent composition pathology remains")
-                # Parent/child language differences remain explicit review evidence.
-                row["child"]["energy"]=energy_review(clip,s,candidate,w.duration_ms,((lo,hi),),
-                    CandidateReviewPolicy(),deadline=deadline)
-                row["child"]["status"]="PROVISIONAL_REVIEW_REQUIRED"
-                s=candidate
+                row["child_attempts"]=[]
+                repaired=False
+                for ci,(guard,temp) in enumerate(((policy.child_guard_ms,policy.child_temperature),)+policy.child_escalations,1):
+                    lo=max(0,min(t.start_ms for t in triggers)-guard)
+                    hi=min(w.duration_ms,max(t.end_ms for t in triggers)+guard)
+                    child_row={"source_interval_ms":[w.global_start_ms+lo,w.global_start_ms+hi],
+                               "guard_ms":guard,"temperature":temp,"status":"NOT_EXECUTED"}
+                    row["child_attempts"].append(child_row);row["child"]=child_row
+                    if hi-lo>policy.child_max_ms or hi<=lo or (lo==0 and hi==w.duration_ms):
+                        child_row["status"]="SKIPPED_NONLOCAL_SCOPE";continue
+                    child=RetryWindow(1,w.global_start_ms+lo,w.global_start_ms+hi)
+                    cp=replace(profile,temperature=temp)
+                    tag=f"w{w.job:03d}_child{ci:02d}"
+                    cs,cr,cq,cd,ca=execute(child,tag,cp,reserve_jobs=len(future),reserve_ms=sum(z.duration_ms for z in future))
+                    child_row.update(native_receipt_sha256=sha256_file(cd/"result.json"),
+                        native_srt_sha256=sha256_file(cd/"transcript.srt"),json_quality=cq,
+                        native_language=language_evidence((cd/"stderr.log").read_text(encoding="utf-8",errors="replace"),cp.language))
+                    _cues(cs,child.duration_ms)
+                    ct=detect_pathologies(cs,child.duration_ms,policy=policy.detection)
+                    child_row["detected"]=[asdict(t) for t in ct]
+                    if ct:
+                        child_row["status"]="REJECTED_RESIDUAL_PATHOLOGY";continue
+                    shifted=_shift(cs,lo,child.duration_ms)
+                    candidate,ledger=assemble_full_timeline(s,shifted,original_duration_ms=w.duration_ms,
+                                                            repaired_audio_window_ms=(lo,hi))
+                    _cues(candidate,w.duration_ms)
+                    remain=detect_pathologies(candidate,w.duration_ms,policy=policy.detection)
+                    stem=f"w{w.job:03d}_child_composed" if ci==1 else tag+"_composed"
+                    _text(output/(stem+".provisional.srt"),candidate)
+                    _write(output/(stem+".ledger.json"),ledger)
+                    child_row.update(composed_sha256=_sha(candidate),hazards=ledger["hazards_count"],
+                                     residual_detected=[asdict(t) for t in remain])
+                    if remain:
+                        child_row["status"]="REJECTED_COMPOSED_PATHOLOGY";continue
+                    child_row["energy"]=energy_review(clip,s,candidate,w.duration_ms,((lo,hi),),
+                        CandidateReviewPolicy(),deadline=deadline)
+                    child_row["status"]="PROVISIONAL_REVIEW_REQUIRED"
+                    child_row["language_change_review"]=row["native_language"]["language"]!=child_row["native_language"]["language"]
+                    s=candidate;repaired=True;break
+                if not repaired:raise ValueError("Child strategies exhausted without structural recovery")
             row["status"]="PROVISIONAL_PARENT_COMPLETE"
             row["selected_srt_text_sha256"]=_sha(s)
             selected.append(s)
@@ -222,13 +234,14 @@ def run_hierarchy(*,workspace:Path,adapter,source:Path,baseline:Path,output:Path
         _cues(joined.text_srt,duration)
         if detect_pathologies(joined.text_srt,duration,policy=policy.detection):
             raise ValueError("Joined recovery pathology remains")
-        full,ledger=assemble_full_timeline(base,joined.text_srt,original_duration_ms=duration,
-            repaired_audio_window_ms=(windows[0].global_start_ms,windows[-1].global_end_ms))
-        remaining_triggers=detect_pathologies(full,duration,policy=policy.detection)
-        if remaining_triggers:raise ValueError("Full timeline pathology remains")
-        energy=energy_review(source,base,full,duration,
-            ((windows[0].global_start_ms,windows[-1].global_end_ms),),
-            CandidateReviewPolicy(),deadline=deadline)
+        if not region_only:
+            full,ledger=assemble_full_timeline(base,joined.text_srt,original_duration_ms=duration,
+                repaired_audio_window_ms=(windows[0].global_start_ms,windows[-1].global_end_ms))
+            remaining_triggers=detect_pathologies(full,duration,policy=policy.detection)
+            if remaining_triggers:raise ValueError("Full timeline pathology remains")
+            energy=energy_review(source,base,full,duration,
+                ((windows[0].global_start_ms,windows[-1].global_end_ms),),
+                CandidateReviewPolicy(),deadline=deadline)
         if remaining()<0:raise TimeoutError("Wall deadline exhausted before composition")
         for rp,h,d,hashes,clip,ch in original_receipts:
             if sha256_file(rp)!=h or sha256_file(clip)!=ch or any(sha256_file(d/n)!=v for n,v in hashes.items()):
@@ -239,12 +252,17 @@ def run_hierarchy(*,workspace:Path,adapter,source:Path,baseline:Path,output:Path
         _write(output/"joined_recovery_ledger.json",{"boundaries":joined.boundaries,"conflicts":joined.conflicts,
             "selected_cues":[{"source_parent_job":c.source_job,"start_ms":c.start_ms,"end_ms":c.end_ms,
                 "text_sha256":_sha(c.text)} for c in joined.segments]})
-        _write(output/"full_timeline_ledger.json",ledger)
-        _text(output/"provisional_full_timeline.srt",full)
-        report.update(status="COMPLETE_PROVISIONAL_REVIEW_REQUIRED",full_preview_written=True,
-            preview_sha256=_sha(full),join_conflicts=list(joined.conflicts),
-            full_hazards=ledger["hazards_count"],energy=energy,
-            residual_output_triggers=0,reused_artifacts_unchanged=True)
+        _text(output/"provisional_region.srt",joined.text_srt)
+        report.update(region_preview_written=True,region_preview_sha256=_sha(joined.text_srt),
+                      join_conflicts=list(joined.conflicts),reused_artifacts_unchanged=True)
+        if region_only:
+            report["status"]="REGION_PROVISIONAL_REVIEW_REQUIRED"
+        else:
+            _write(output/"full_timeline_ledger.json",ledger)
+            _text(output/"provisional_full_timeline.srt",full)
+            report.update(status="COMPLETE_PROVISIONAL_REVIEW_REQUIRED",full_preview_written=True,
+                preview_sha256=_sha(full),full_hazards=ledger["hazards_count"],energy=energy,
+                residual_output_triggers=0)
     except (ValueError,TypeError,KeyError,OSError) as exc:
         report["status"]="UNRESOLVED_FAIL_CLOSED"
         report["failure_type"]=type(exc).__name__
